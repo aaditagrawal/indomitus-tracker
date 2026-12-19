@@ -1,57 +1,64 @@
 import { NextResponse } from "next/server";
-import { drizzle } from "drizzle-orm/libsql";
-import { createClient } from "@libsql/client";
-import { teamOrganizers } from "@/db/schema";
-import { eq } from "drizzle-orm";
-
-interface RouteParams {
-  params: {
-    id: string;
-  };
-}
+import { and, eq, inArray } from "drizzle-orm";
+import { withDatabase } from "@/db/client";
+import { teamOrganizers, teams, users } from "@/db/schema";
+import { parseId } from "@/lib/validation";
 
 export async function POST(
   request: Request,
-  context: unknown,
+  { params }: { params: Promise<{ id: string }> },
 ): Promise<Response> {
-  // Narrow the unknown context to our expected type
-  const { params } = context as RouteParams;
-  const { id } = params;
-  const teamId = parseInt(id, 10);
-  if (isNaN(teamId)) {
+  const teamId = parseId((await params).id);
+  if (teamId === null) {
     return NextResponse.json({ error: "Invalid team ID" }, { status: 400 });
   }
 
-  const body = await request.json();
-  const organizerIds: number[] = body.organizerIds;
-  if (!Array.isArray(organizerIds)) {
+  const body = await request.json().catch(() => null);
+  const organizerIds: number[] = body?.organizerIds;
+  if (
+    !Array.isArray(organizerIds) ||
+    organizerIds.some((id) => typeof id !== "number" || parseId(id) === null) ||
+    new Set(organizerIds).size !== organizerIds.length
+  ) {
     return NextResponse.json(
       { error: "Invalid organizer IDs" },
       { status: 400 },
     );
   }
 
-  const client = createClient({
-    url: `file:${process.env.DB_FILE_NAME || "./indomitus.db"}`,
-  });
-  const db = drizzle(client);
+  try {
+    return await withDatabase((db) => db.transaction(async (tx) => {
+      const team = await tx.select({ id: teams.team_id }).from(teams)
+        .where(eq(teams.team_id, teamId)).get();
+      if (!team) {
+        return NextResponse.json({ error: "Team not found" }, { status: 404 });
+      }
 
-  // Delete existing mappings for the team
-  await db.delete(teamOrganizers).where(eq(teamOrganizers.team_id, teamId));
+      if (organizerIds.length) {
+        const eligible = await tx.select({ id: users.id }).from(users).where(and(
+          inArray(users.id, organizerIds),
+          inArray(users.role, ["ORGANIZER", "ADMIN"]),
+        ));
+        if (eligible.length !== organizerIds.length) {
+          return NextResponse.json({ error: "Invalid organizer IDs" }, { status: 400 });
+        }
+      }
 
-  // Insert new mappings if any organizer IDs are provided
-  if (organizerIds.length > 0) {
-    const insertData = organizerIds.map((organizerId) => ({
-      team_id: teamId,
-      organizer_id: organizerId,
+      await tx.delete(teamOrganizers).where(eq(teamOrganizers.team_id, teamId));
+      if (organizerIds.length) {
+        await tx.insert(teamOrganizers).values(organizerIds.map((organizerId) => ({
+          team_id: teamId,
+          organizer_id: organizerId,
+        })));
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: "Team organizers updated successfully",
+      });
     }));
-    await db.insert(teamOrganizers).values(insertData);
+  } catch (error) {
+    console.error("Error updating team organizers:", error);
+    return NextResponse.json({ error: "Failed to update team organizers" }, { status: 500 });
   }
-
-  await client.close();
-
-  return NextResponse.json({
-    success: true,
-    message: "Team organizers updated successfully",
-  });
 }

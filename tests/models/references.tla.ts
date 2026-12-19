@@ -6,12 +6,14 @@ let participant = true;
 let assignment = true;
 let ticket = true;
 let arrival = true;
-let replacing = false;
 let insertedForMissingTeam = false;
 
 export function deleteTeam() {
   if (!team) return;
   participant = false;
+  assignment = false;
+  ticket = false;
+  arrival = false;
   team = false;
 }
 
@@ -22,16 +24,15 @@ export function deleteOrganizer() {
 }
 
 export function clearAssignments() {
-  if (replacing) return;
+  // A separate request with an intentionally empty list.
+  if (!team) return;
   assignment = false;
-  replacing = true;
 }
 
 export function assign() {
-  if (!replacing) return;
+  if (!team || !organizer) return;
   insertedForMissingTeam = !team;
   assignment = true;
-  replacing = false;
 }
 
 export const requireTeam = () => !insertedForMissingTeam;

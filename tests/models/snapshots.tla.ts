@@ -7,22 +7,18 @@ let header = false;
 let child = false;
 let finished = false;
 
-export function readParent(kind: View) {
+// One SELECT for counts or one deferred libSQL batch for team details.
+export function readSnapshot(kind: View) {
   if (view !== "idle") return;
   view = kind;
   header = present;
+  child = present;
+  finished = true;
 }
 
 export function deleteParent() {
   if (!present) return;
   present = false;
-}
-
-export function readChild() {
-  if (view === "idle" || finished) return;
-  // Participant count, participant list, or organizer's assigned team count.
-  child = present;
-  finished = true;
 }
 
 export const dashboardTotals = () => !finished || view !== "dashboard" || header === child;

@@ -1,11 +1,12 @@
+import { leaderIndexOf, parseId } from "../../src/lib/validation";
+
 // Numeric path/query IDs and the room selected in POST /teams.
 let input = "";
 let parsed: number | null = null;
 
 export function requestId(value: "" | "1" | "2" | "10" | "1x" | "1.5" | "-1" | "0" | "0x10") {
   input = value;
-  const id = parseInt(value);
-  parsed = isNaN(id) ? null : id;
+  parsed = parseId(value);
 }
 
 export const exactId = () =>
@@ -18,7 +19,7 @@ let leader = -1;
 export function nominate(values: boolean[]) {
   flags = values;
   const participants = values.map((isLeader) => ({ isLeader }));
-  leader = participants.findIndex((p) => p.isLeader);
+  leader = leaderIndexOf(participants);
 }
 
 export const singleLeader = () => flags.filter((flag) => flag).length === 1

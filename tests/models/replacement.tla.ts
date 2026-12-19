@@ -3,16 +3,17 @@ let phase = { alice: 0, bob: 0 };
 let assigned = { original: true, alice: false, bob: false };
 let lastSuccess: "original" | "alice" | "bob" = "original";
 
-export function clearPrevious(writer: "alice" | "bob") {
+export function beginReplacement(writer: "alice" | "bob") {
   if (phase[writer] !== 0) return;
-  phase[writer] = 1;
-  assigned = { original: false, alice: false, bob: false };
+  phase = { ...phase, [writer]: 1 };
 }
 
 export function insertReplacement(writer: "alice" | "bob", fails: boolean) {
   if (phase[writer] !== 1) return;
-  phase[writer] = fails ? 3 : 2;
+  phase = { ...phase, [writer]: fails ? 3 : 2 };
+  // Only committed state is visible. An insert failure rolls back the delete.
   if (!fails) {
+    assigned = { original: false, alice: false, bob: false };
     assigned[writer] = true;
     lastSuccess = writer;
   }
