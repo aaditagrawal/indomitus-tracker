@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
-import { drizzle } from "drizzle-orm/libsql";
-import { createClient } from "@libsql/client";
+import { count, eq, inArray } from "drizzle-orm";
+import { withDatabase } from "@/db/client";
 import { teams, rooms, participants, teamOrganizers } from "@/db/schema";
-import { eq, count } from "drizzle-orm"; // Import count instead of sql
+import { leaderIndexOf, parseId } from "@/lib/validation";
 
 interface TeamParticipant {
   name: string;
@@ -24,61 +24,34 @@ interface CreateTeamData {
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
-    const organizerId = searchParams.get("organizerId");
-
-    const client = createClient({
-      url: `file:${process.env.DB_FILE_NAME || "./indomitus.db"}`,
-    });
-
-    const db = drizzle(client);
-
-    let teamsData;
-    if (organizerId) {
-      // If filtering by organizerId, join the teamOrganizers table
-      teamsData = await db
-        .select({
-          team_id: teams.team_id,
-          team_name: teams.team_name,
-          room_id: teams.room_id,
-          room_name: rooms.room_name,
-          team_leader_id: teams.team_leader_id,
-        })
-        .from(teams)
-        .innerJoin(teamOrganizers, eq(teamOrganizers.team_id, teams.team_id))
-        .leftJoin(rooms, eq(teams.room_id, rooms.room_id))
-        .where(eq(teamOrganizers.organizer_id, parseInt(organizerId)));
-    } else {
-      // Otherwise, return all teams
-      teamsData = await db
-        .select({
-          team_id: teams.team_id,
-          team_name: teams.team_name,
-          room_id: teams.room_id,
-          room_name: rooms.room_name,
-          team_leader_id: teams.team_leader_id,
-        })
-        .from(teams)
-        .leftJoin(rooms, eq(teams.room_id, rooms.room_id));
+    const organizerId = parseId(searchParams.get("organizerId"));
+    if (searchParams.has("organizerId") && organizerId === null) {
+      return NextResponse.json({ error: "Invalid organizer ID" }, { status: 400 });
     }
 
-    // Scan participants once instead of issuing one count query per team.
-    const participantCounts = teamsData.length === 0
-      ? []
-      : await db
-          .select({ team_id: participants.team_id, count: count() })
-          .from(participants)
-          .groupBy(participants.team_id);
-    const countsByTeam = new Map(
-      participantCounts.map((row) => [row.team_id, row.count]),
-    );
-    const teamsWithParticipantCount = teamsData.map((team) => ({
-      ...team,
-      participant_count: countsByTeam.get(team.team_id) ?? 0,
-    }));
+    const result = await withDatabase((db) => {
+      const assignedTeams = organizerId === null ? undefined : db
+        .select({ teamId: teamOrganizers.team_id })
+        .from(teamOrganizers)
+        .where(eq(teamOrganizers.organizer_id, organizerId));
 
-    await client.close();
+      return db
+        .select({
+          team_id: teams.team_id,
+          team_name: teams.team_name,
+          room_id: teams.room_id,
+          room_name: rooms.room_name,
+          team_leader_id: teams.team_leader_id,
+          participant_count: count(participants.participant_id),
+        })
+        .from(teams)
+        .leftJoin(rooms, eq(teams.room_id, rooms.room_id))
+        .leftJoin(participants, eq(teams.team_id, participants.team_id))
+        .where(assignedTeams && inArray(teams.team_id, assignedTeams))
+        .groupBy(teams.team_id);
+    });
 
-    return NextResponse.json(teamsWithParticipantCount);
+    return NextResponse.json(result);
   } catch (error) {
     console.error("Error fetching teams:", error);
     return NextResponse.json(
@@ -90,16 +63,17 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    // Use the interface for proper typing
     const data: CreateTeamData = await request.json();
-    const { teamName, roomId, participants: teamParticipants } = data;
+    const { teamName, participants: teamParticipants } = data;
+    const roomId = parseId(data.roomId);
 
     if (
       !teamName ||
-      !roomId ||
-      !teamParticipants ||
+      roomId === null ||
+      !Array.isArray(teamParticipants) ||
       teamParticipants.length < 1 ||
-      teamParticipants.length > 3
+      teamParticipants.length > 3 ||
+      teamParticipants.some((p) => !p?.name || typeof p.isLeader !== "boolean")
     ) {
       return NextResponse.json(
         {
@@ -110,32 +84,24 @@ export async function POST(request: Request) {
       );
     }
 
-    // Find team leader
-    const leaderIndex = teamParticipants.findIndex(
-      (p: TeamParticipant) => p.isLeader,
-    );
-
+    const leaderIndex = leaderIndexOf(teamParticipants);
     if (leaderIndex === -1) {
       return NextResponse.json(
-        { error: "A team leader must be designated" },
+        { error: "Exactly one team leader must be designated" },
         { status: 400 },
       );
     }
 
-    const client = createClient({
-      url: `file:${process.env.DB_FILE_NAME || "./indomitus.db"}`,
-    });
+    const result = await withDatabase((db) => db.transaction(async (tx) => {
+      const room = await tx.select({ id: rooms.room_id }).from(rooms)
+        .where(eq(rooms.room_id, roomId)).get();
+      if (!room) return null;
 
-    const db = drizzle(client);
-
-    // Start a transaction
-    const result = await db.transaction(async (tx) => {
-      // Create the team first
       const teamResult = await tx
         .insert(teams)
         .values({
           team_name: teamName,
-          room_id: parseInt(roomId),
+          room_id: roomId,
           // Set team_leader_id to null initially, will update after creating participants
           team_leader_id: null,
         })
@@ -174,10 +140,11 @@ export async function POST(request: Request) {
         teamId,
         message: "Team created successfully",
       };
-    });
+    }));
 
-    await client.close();
-
+    if (!result) {
+      return NextResponse.json({ error: "Room not found" }, { status: 400 });
+    }
     return NextResponse.json(result);
   } catch (error) {
     console.error("Error creating team:", error);

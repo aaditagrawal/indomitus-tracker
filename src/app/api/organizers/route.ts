@@ -1,54 +1,24 @@
 import { NextResponse } from "next/server";
-import { drizzle } from "drizzle-orm/libsql";
-import { createClient } from "@libsql/client";
-import { users } from "@/db/schema";
-import { eq, sql, or } from "drizzle-orm"; // Import 'or' function from drizzle-orm
+import { count, eq, inArray } from "drizzle-orm";
+import { withDatabase } from "@/db/client";
+import { teamOrganizers, users } from "@/db/schema";
 import { hashPassword } from "@/lib/auth";
-import { teamOrganizers } from "@/db/schema";
 
 export async function GET() {
   try {
-    const client = createClient({
-      url: `file:${process.env.DB_FILE_NAME || "./indomitus.db"}`,
-    });
-
-    const db = drizzle(client);
-
-    // Get organizers, admins, and superadmins
-    const organizers = await db
+    const organizers = await withDatabase((db) => db
       .select({
         id: users.id,
         email: users.email,
         role: users.role,
+        teamsCount: count(teamOrganizers.team_id),
       })
       .from(users)
-      .where(
-        or(
-          // Use 'or' to include different roles
-          eq(users.role, "ORGANIZER"),
-          eq(users.role, "ADMIN"),
-          eq(users.role, "SUPERADMIN"),
-        ),
-      );
+      .leftJoin(teamOrganizers, eq(teamOrganizers.organizer_id, users.id))
+      .where(inArray(users.role, ["ORGANIZER", "ADMIN", "SUPERADMIN"]))
+      .groupBy(users.id));
 
-    // Get team counts for each organizer
-    const organizersWithTeamCounts = await Promise.all(
-      organizers.map(async (organizer) => {
-        const teamCount = await db
-          .select({ count: sql`count(*)` })
-          .from(teamOrganizers)
-          .where(eq(teamOrganizers.organizer_id, organizer.id));
-
-        return {
-          ...organizer,
-          teamsCount: teamCount[0].count || 0,
-        };
-      }),
-    );
-
-    await client.close();
-
-    return NextResponse.json(organizersWithTeamCounts);
+    return NextResponse.json(organizers);
   } catch (error) {
     console.error("Error fetching organizers:", error);
     return NextResponse.json(
@@ -86,47 +56,26 @@ export async function POST(request: Request) {
     // In a real app, this would be handled by authentication middleware
     // For now, we'll trust the client-side checks (not ideal for production)
 
-    const client = createClient({
-      url: `file:${process.env.DB_FILE_NAME || "./indomitus.db"}`,
-    });
+    const hashedPassword = await hashPassword(password);
+    const user = await withDatabase((db) => db.transaction(async (tx) => {
+      const existingUser = await tx.select({ id: users.id }).from(users)
+        .where(eq(users.email, email)).limit(1).get();
+      if (existingUser) return null;
 
-    const db = drizzle(client);
+      return tx.insert(users)
+        .values({ email, password: hashedPassword, role: userRole })
+        .returning({ id: users.id, email: users.email, role: users.role })
+        .get();
+    }));
 
-    // Check if email already exists
-    const existingUser = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, email));
-
-    if (existingUser.length > 0) {
-      await client.close();
+    if (!user) {
       return NextResponse.json(
         { error: "Email already exists" },
         { status: 400 },
       );
     }
 
-    // Hash the password
-    const hashedPassword = await hashPassword(password);
-
-    // Create the user
-    const result = await db
-      .insert(users)
-      .values({
-        email,
-        password: hashedPassword,
-        role: userRole,
-      })
-      .returning();
-
-    await client.close();
-
-    // Return user data without password
-    return NextResponse.json({
-      id: result[0].id,
-      email: result[0].email,
-      role: result[0].role,
-    });
+    return NextResponse.json(user);
   } catch (error) {
     console.error("Error creating user:", error);
     return NextResponse.json(
